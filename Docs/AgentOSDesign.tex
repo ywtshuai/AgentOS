@@ -1,0 +1,610 @@
+\documentclass[UTF8,a4paper,12pt]{ctexart}
+
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{multirow}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric, shapes.misc}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  urlcolor=blue!60!black,
+  citecolor=blue!60!black
+}
+
+\lstdefinestyle{agentcode}{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  columns=fullflexible,
+  frame=single,
+  framerule=0.4pt,
+  rulecolor=\color{black!30},
+  backgroundcolor=\color{black!3},
+  keywordstyle=\color{blue!70!black},
+  commentstyle=\color{green!40!black},
+  stringstyle=\color{orange!70!black},
+  showstringspaces=false
+}
+\lstset{style=agentcode}
+
+\title{\textbf{Agent-OS 设计文档}\\
+\large 基于 rCore-Tutorial v3 的 AI Agent 操作系统内核扩展}
+\author{Agent-OS 项目组}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Agent-OS 是一个基于 rCore-Tutorial v3 的教学操作系统扩展项目，面向 ``大语言模型驱动的 AI 智能体操作系统支持'' 赛题实现。项目将 AI Agent 作为操作系统的一等进程来管理，在内核中加入 Agent 进程元信息、用户态 Agent Context 区、结构化 Tool Call 接口、Context Path 管理、心跳/消息唤醒机制，以及面向 Agent 查询模式的语义文件属性表。
+
+系统运行目标为 RISC-V 64 QEMU。用户态 Agent 使用确定性程序模拟 Agent Loop，不依赖外部 LLM API，从而保证测试和演示可复现。本文档说明设计目标、总体架构、关键系统调用、数据结构、各赛题任务完成情况、综合演示流程、测试结果和当前边界。
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{赛题需求理解}
+
+赛题的核心问题是：如果将 AI Agent 视为操作系统的一等公民，内核应该提供哪些原生机制。传统操作系统只将程序抽象为进程，系统调用以原始参数为主，文件系统主要按路径访问，调度器也不了解 Agent Loop 的 ``思考--行动--观察--再思考'' 迭代模式。Agent-OS 的设计目标不是把大模型放入内核，而是把 Agent 运行时高频使用的操作系统机制下沉为原生能力：
+
+\begin{itemize}[leftmargin=2em]
+  \item Agent 进程身份与资源配额由内核维护；
+  \item Agent 高频访问的上下文缓存放在用户态 Agent Context 中；
+  \item Agent 通过结构化 Tool Call 与内核交互；
+  \item 每轮工具调用和观察结果进入 Context Path；
+  \item Agent Loop 可以由内核心跳和消息事件唤醒；
+  \item 文件访问可以通过语义属性查询，而不只依赖完整路径。
+\end{itemize}
+
+设计中最重要的原则是\textbf{机制与策略分离}：内核负责身份、安全、配额、调度、工具分发和唤醒等机制；用户态 Agent 负责策略、结果解释、缓存复用和决策逻辑。这样既保留操作系统对资源和安全边界的控制，也避免每次读取上下文都进入内核造成额外开销。
+
+\section{完成度概览}
+
+\begin{longtable}{p{0.23\linewidth}p{0.16\linewidth}p{0.50\linewidth}}
+\toprule
+\textbf{赛题模块} & \textbf{完成情况} & \textbf{对应实现} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{赛题模块} & \textbf{完成情况} & \textbf{对应实现} \\
+\midrule
+\endhead
+任务一：Agent 进程创建与地址空间设计 & 已完成 &
+\texttt{sys\_agent\_create}、\texttt{sys\_agent\_info}、PCB 中的 \texttt{AgentMeta}、64KB 用户态 Agent Context 映射。\\
+\midrule
+任务二：结构化交互接口 & 已完成 &
+\texttt{sys\_tool\_call}、\texttt{sys\_tool\_list}、固定二进制 Tool ABI，以及 \texttt{get\_system\_status}、\texttt{query\_process}、\texttt{send\_message}、\texttt{query\_file} 四个工具。\\
+\midrule
+任务三：Context Path 管理 & 已完成 &
+\texttt{sys\_context\_push/query/rollback/clear}，Context Path 节点正文写入 Agent Context，PCB 保存元信息和有界节点索引。\\
+\midrule
+任务四：文件查询扩展 & 已实现演示版 &
+内存态语义文件属性表，支持 \texttt{type/owner/tag/priority}，支持多条件 AND 查询和访问次数对比。\\
+\midrule
+任务五：Agent Loop 内核运行机制 & 已实现核心机制 &
+\texttt{sys\_agent\_heartbeat\_set/stop}、\texttt{sys\_agent\_wait}、心跳唤醒、\texttt{send\_message} 消息唤醒。\\
+\midrule
+任务六：综合演示与创新 & 已完成 &
+\texttt{agent\_demo full}：Admin-Agent 系统管理员场景，整合 Agent 创建、Tool Call、Context Path、心跳、消息唤醒和文件语义查询。\\
+\bottomrule
+\end{longtable}
+
+\section{总体架构}
+
+\subsection{模块划分}
+
+Agent-OS 在 rCore 原有进程、地址空间、系统调用、调度器和文件系统基础上增加 Agent 子系统。图~\ref{fig:architecture} 给出了总体结构。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  node distance=1.05cm and 1.15cm,
+  box/.style={draw, rounded corners, align=center, minimum width=3.2cm, minimum height=0.85cm},
+  smallbox/.style={draw, rounded corners, align=center, minimum width=2.8cm, minimum height=0.78cm},
+  arrow/.style={-{Latex[length=2mm]}, thick}
+]
+  \node[box, fill=blue!8] (agent) {用户态 Agent 程序\\确定性 Agent Loop};
+  \node[box, fill=green!8, below=of agent] (syscall) {Agent 系统调用层};
+  \node[smallbox, fill=yellow!10, below left=of syscall] (pcb) {PCB\\AgentMeta};
+  \node[smallbox, fill=yellow!10, below=of syscall] (tool) {Tool Call\\分发器};
+  \node[smallbox, fill=yellow!10, below right=of syscall] (ctx) {Context Path\\管理器};
+  \node[smallbox, fill=orange!10, below=of tool] (agentctx) {用户态\\Agent Context};
+  \node[smallbox, fill=purple!8, left=of agentctx] (loop) {Agent Loop\\心跳/消息唤醒};
+  \node[smallbox, fill=purple!8, right=of agentctx] (file) {语义文件\\属性查询};
+  \node[smallbox, fill=gray!10, below=of loop] (sched) {rCore 调度器\\定时器};
+  \node[smallbox, fill=gray!10, below=of file] (attr) {内存态\\文件属性表};
+
+  \draw[arrow] (agent) -- (syscall);
+  \draw[arrow] (syscall) -- (pcb);
+  \draw[arrow] (syscall) -- (tool);
+  \draw[arrow] (syscall) -- (ctx);
+  \draw[arrow] (tool) -- (agentctx);
+  \draw[arrow] (ctx) -- (agentctx);
+  \draw[arrow] (syscall) -- (loop);
+  \draw[arrow] (syscall) -- (file);
+  \draw[arrow] (loop) -- (sched);
+  \draw[arrow] (file) -- (attr);
+\end{tikzpicture}
+\caption{Agent-OS 总体架构}
+\label{fig:architecture}
+\end{figure}
+
+各模块职责如下：
+
+\begin{itemize}[leftmargin=2em]
+  \item \textbf{PCB AgentMeta}：保存 Agent 类型、心跳周期、资源配额、Loop 状态、Context Path 元信息、Agent Context 地址等内核可信信息。
+  \item \textbf{Agent Context}：用户态 64KB 映射区，用于保存工具结果、Context Path 节点正文和高频缓存。
+  \item \textbf{Tool Call 分发器}：解析固定二进制请求，执行内核工具，并将结构化结果写入 Agent Context。
+  \item \textbf{Context Path 管理器}：维护 Agent Loop 每轮请求与观察的路径节点，支持追加、查询、回滚和清空。
+  \item \textbf{Agent Loop 唤醒机制}：支持心跳唤醒和消息唤醒，使 Agent 无事可做时真正阻塞。
+  \item \textbf{语义文件属性表}：作为 Agent 可查询的语义目录，支持按属性组合查询。
+\end{itemize}
+
+\subsection{运行轨迹}
+
+\texttt{agent\_demo full} 展示了 Agent-OS 的端到端运行路径：
+
+\begin{enumerate}[leftmargin=2em]
+  \item Admin-Agent 注册心跳并调用 \texttt{sys\_agent\_wait} 进入阻塞；
+  \item 内核定时器扫描心跳 deadline，唤醒等待中的 Admin-Agent；
+  \item Admin-Agent 调用 \texttt{sys\_tool\_call} 请求 \texttt{get\_system\_status}；
+  \item 内核工具分发器执行工具，并把结构化结果写入 Agent Context；
+  \item Admin-Agent 调用 \texttt{sys\_context\_push} 将本轮请求和观察记录进 Context Path；
+  \item Admin-Agent 通过 \texttt{query\_file} 按语义属性查询文件；
+  \item Admin-Agent 通过 \texttt{send\_message} 唤醒 Worker-Agent；
+  \item 最后通过 \texttt{sys\_context\_query} 打印完整 Context Path。
+\end{enumerate}
+
+\begin{lstlisting}[language={},caption={综合演示中的关键运行轨迹}]
+[运行轨迹] Agent -> sys_agent_wait()：进程离开 ready 队列并休眠
+[运行轨迹] Agent -> sys_tool_call(tool_id=1, params=0)：发起结构化工具调用
+[运行轨迹] 内核 -> Agent Context：写入结果 offset=104 len=56
+[运行轨迹] Agent -> sys_context_push(tool_id=1, request_len=17, result_len=13)：记录本轮观察
+[运行轨迹] 内核 -> Context Path：node_id=2 prev_id=1 request_offset=160 result_offset=177
+\end{lstlisting}
+
+\section{任务一：Agent 进程创建与地址空间设计}
+
+\subsection{PCB 扩展}
+
+在 rCore 的 \texttt{TaskControlBlockInner} 中增加：
+
+\begin{lstlisting}[language={},caption={PCB 中的 Agent 元信息入口}]
+pub agent: Option<AgentMeta>,
+\end{lstlisting}
+
+\texttt{None} 表示普通进程，\texttt{Some(AgentMeta)} 表示 Agent 进程。\texttt{AgentMeta} 保存：
+
+\begin{itemize}[leftmargin=2em]
+  \item \texttt{agent\_type}：用户定义的 Agent 类型；
+  \item \texttt{heartbeat\_interval}、\texttt{heartbeat\_next\_at}：心跳周期和下一次唤醒时间；
+  \item \texttt{pending\_wake\_reason}、\texttt{pending\_messages}：待处理唤醒原因和消息计数；
+  \item \texttt{resource\_quota}：Agent Context/Context Path 的资源配额；
+  \item \texttt{loop\_state}：Agent Loop 状态；
+  \item \texttt{context\_node\_count}、\texttt{context\_write\_offset}、\texttt{context\_active\_node}、\texttt{context\_next\_node}：Context Path 元信息；
+  \item \texttt{agent\_context\_base}、\texttt{agent\_context\_size}：用户态 Agent Context 映射信息。
+\end{itemize}
+
+\subsection{Agent Context 地址空间}
+
+Agent Context 固定大小为 64KB，位于用户地址空间中靠近 Trap Context 的区域。内核负责映射该区域并记录基址，Agent 进程可直接读写其内容。图~\ref{fig:address-space} 展示了地址空间布局。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  mem/.style={draw, minimum width=5cm, minimum height=0.75cm, align=center}
+]
+  \node[mem, fill=red!8] (tramp) {Trampoline};
+  \node[mem, fill=red!8, below=0pt of tramp] (trap) {Trap Context};
+  \node[mem, fill=blue!10, below=0pt of trap] (agent) {Agent Context 64KB\\上下文路径、工具结果缓存};
+  \node[mem, fill=green!8, below=0pt of agent] (heap) {用户堆};
+  \node[mem, fill=yellow!8, below=0pt of heap] (data) {数据段};
+  \node[mem, fill=yellow!8, below=0pt of data] (text) {代码段};
+  \node[right=0.4cm of tramp] {高地址};
+  \node[right=0.4cm of text] {低地址};
+\end{tikzpicture}
+\caption{Agent 进程用户地址空间布局}
+\label{fig:address-space}
+\end{figure}
+
+\subsection{系统调用}
+
+\begin{longtable}{p{0.18\linewidth}p{0.30\linewidth}p{0.42\linewidth}}
+\toprule
+\textbf{ID} & \textbf{系统调用} & \textbf{功能} \\
+\midrule
+500 & \texttt{sys\_agent\_create} & 将当前进程登记为 Agent，初始化 PCB AgentMeta，并映射 64KB Agent Context。\\
+501 & \texttt{sys\_agent\_info} & 查询当前进程或指定 pid 的 Agent 元信息。\\
+\bottomrule
+\end{longtable}
+
+\subsection{fork 语义}
+
+Agent 身份不会通过 \texttt{fork()} 隐式继承。若父进程是 Agent，子进程会移除复制来的 Agent Context 映射，保证 ``PCB 元信息'' 与 ``地址空间语义'' 一致。这避免了多个进程误共享同一 Agent 身份和 Context 区。
+
+\section{任务二：结构化 Tool Call 接口}
+
+\subsection{协议设计}
+
+为降低教学内核中的解析复杂度，Agent-OS 采用固定二进制 ABI，而不是在内核中解析 JSON。请求和响应结构如下：
+
+\begin{lstlisting}[language=C,caption={Tool Call ABI}]
+ToolRequest {
+    tool_id,
+    param_count,
+    params[4] = ToolParam {
+        key_id,
+        value_type,
+        value
+    }
+}
+
+ToolResponse {
+    status,
+    result_len,
+    result_offset
+}
+\end{lstlisting}
+
+该协议具备三个特点：
+
+\begin{itemize}[leftmargin=2em]
+  \item \textbf{可解析}：所有字段固定宽度，内核可直接按结构体解析；
+  \item \textbf{可扩展}：通过 \texttt{tool\_id}、\texttt{key\_id} 和 \texttt{value\_type} 扩展工具与参数；
+  \item \textbf{低拷贝}：响应正文写入 Agent Context，系统调用返回中只携带 offset 和 length。
+\end{itemize}
+
+\subsection{内核工具集}
+
+\begin{longtable}{p{0.27\linewidth}p{0.55\linewidth}p{0.12\linewidth}}
+\toprule
+\textbf{工具} & \textbf{功能} & \textbf{tool\_id} \\
+\midrule
+\texttt{get\_system\_status} & 返回进程数、Agent 数、ready/running/zombie 计数、当前 pid 和时间戳。 & 1\\
+\texttt{query\_process} & 根据进程状态或 Agent 类型查询进程，返回结构化进程摘要。 & 2\\
+\texttt{send\_message} & 向目标 Agent 发送结构化消息，并通过消息事件唤醒目标 Agent。 & 3\\
+\texttt{query\_file} & 根据 \texttt{type/owner/tag/priority} 查询语义文件属性表，返回结构化结果。 & 4\\
+\bottomrule
+\end{longtable}
+
+\subsection{错误处理}
+
+\begin{longtable}{p{0.18\linewidth}p{0.68\linewidth}}
+\toprule
+\textbf{错误码} & \textbf{含义} \\
+\midrule
+\texttt{-3} & 当前进程不是 Agent，不能调用 Agent 专属接口。\\
+\texttt{-4} & 未知 tool id。\\
+\texttt{-5} & 参数数量或参数类型错误。\\
+\texttt{-6} & Agent Context 或属性表配额不足。\\
+\texttt{-7} & 目标对象不存在，或目标不满足操作要求。\\
+\bottomrule
+\end{longtable}
+
+\section{任务三：Context Path 管理}
+
+\subsection{分层存储}
+
+Context Path 记录 Agent Loop 中每一轮的请求与观察结果。Agent-OS 将其拆分为两层：
+
+\begin{itemize}[leftmargin=2em]
+  \item \textbf{内核态 PCB}：保存节点数量、active 节点、写入 offset、下一个节点 id、近期节点索引和配额状态；
+  \item \textbf{用户态 Agent Context}：保存节点正文，包括请求摘要和结果摘要。
+\end{itemize}
+
+这种设计符合机制与策略分离：内核能限制路径增长和管理回滚语义，用户态则能高速读取上下文内容。
+
+\subsection{节点结构}
+
+\begin{lstlisting}[language=C,caption={Context Path 节点}]
+ContextNode {
+    node_id,
+    prev_id,
+    timestamp,
+    tool_id,
+    request_offset,
+    request_len,
+    result_offset,
+    result_len,
+    node_offset,
+    flags
+}
+\end{lstlisting}
+
+\subsection{系统调用}
+
+\begin{longtable}{p{0.24\linewidth}p{0.62\linewidth}}
+\toprule
+\textbf{系统调用} & \textbf{功能} \\
+\midrule
+\texttt{sys\_context\_push} & 向路径追加节点，同时更新内核元信息和用户态 Agent Context 内容。\\
+\texttt{sys\_context\_query} & 查询近期 Context Path 节点。\\
+\texttt{sys\_context\_rollback} & 回滚 active 节点到指定历史节点。\\
+\texttt{sys\_context\_clear} & 清空当前 Context Path。\\
+\bottomrule
+\end{longtable}
+
+\subsection{配额与淘汰}
+
+路径配额由 \texttt{resource\_quota} 控制。当新节点写入会超过配额时，当前实现将写入 offset 重置为 0，并清空旧 live 节点元数据。这是简化版 FIFO 策略，能够防止 Agent 无限增长上下文导致内存耗尽，并保持教学演示可控。
+
+\section{任务四：语义文件查询扩展}
+
+\subsection{设计目标}
+
+传统文件系统要求调用者知道完整路径，而 Agent 更自然的访问方式是描述目标属性。例如：
+
+\begin{lstlisting}[language={}]
+query_file(type=memory, owner=worker, tag=social)
+\end{lstlisting}
+
+Agent-OS 在不修改 easy-fs 磁盘 inode 格式的前提下，增加内存态语义文件属性表。该表作为 Agent 可查询的语义目录，支持文件属性设置、删除、多条件组合查询和结构化结果缓存。
+
+\subsection{属性项}
+
+每个属性项包含：
+
+\begin{itemize}[leftmargin=2em]
+  \item \texttt{path}：逻辑文件路径或文件名；
+  \item \texttt{type}：文件类型，例如 memory/log；
+  \item \texttt{owner}：所属 Agent；
+  \item \texttt{tag}：语义标签；
+  \item \texttt{priority}：优先级。
+\end{itemize}
+
+属性管理接口包括：
+
+\begin{longtable}{p{0.25\linewidth}p{0.60\linewidth}}
+\toprule
+\textbf{系统调用} & \textbf{功能} \\
+\midrule
+\texttt{sys\_file\_attr\_set} & 为逻辑文件注册或更新可查询属性。\\
+\texttt{sys\_file\_attr\_delete} & 删除指定路径的属性项。\\
+\bottomrule
+\end{longtable}
+
+\subsection{查询与性能指标}
+
+\texttt{query\_file} 支持对 \texttt{type/owner/tag/priority} 的 AND 查询。结果写入 Agent Context，返回结构化摘要和访问次数指标：
+
+\begin{itemize}[leftmargin=2em]
+  \item \texttt{traversal\_visits}：全表遍历模型下需要访问的槽位数；
+  \item \texttt{indexed\_visits}：使用第一个查询条件筛出的候选项数量。
+\end{itemize}
+
+在综合演示中，查询条件为：
+
+\begin{lstlisting}[language={}]
+type=memory AND owner=worker AND tag=social
+\end{lstlisting}
+
+输出为：
+
+\begin{lstlisting}[language={}]
+query_file matches=1 traversal=64 indexed=2 first=m7_b
+\end{lstlisting}
+
+这说明全量遍历模型需要检查 64 个语义表槽位，而候选查询只需检查 2 个条目，访问次数减少 96.875\%。
+
+\section{任务五：Agent Loop 内核运行机制}
+
+\subsection{状态与唤醒原因}
+
+Agent-OS 将 Agent Loop 的关键状态保存于 \texttt{AgentMeta.loop\_state}。当前状态包括：
+
+\begin{itemize}[leftmargin=2em]
+  \item \texttt{Ready}：可运行；
+  \item \texttt{Waiting}：等待心跳或消息；
+  \item \texttt{Running}：正在运行；
+  \item \texttt{Finished}：任务结束。
+\end{itemize}
+
+唤醒原因使用 bitset 返回：
+
+\begin{itemize}[leftmargin=2em]
+  \item \texttt{AGENT\_WAKE\_HEARTBEAT = 1}；
+  \item \texttt{AGENT\_WAKE\_MESSAGE = 2}。
+\end{itemize}
+
+\subsection{心跳机制}
+
+\texttt{sys\_agent\_heartbeat\_set(interval\_ms)} 设置心跳周期和下一次 deadline。Agent 调用 \texttt{sys\_agent\_wait} 后进入阻塞状态，不再占用 CPU。定时器中断扫描 Agent 心跳 deadline，到期后设置唤醒原因并将 Agent 放回调度队列。
+
+\subsection{消息唤醒}
+
+\texttt{send\_message} 工具向目标 Agent 增加待处理消息计数，并触发 \texttt{AGENT\_WAKE\_MESSAGE}。若目标 Agent 正在 \texttt{sys\_agent\_wait} 中阻塞，则被立即唤醒。这样可以演示多 Agent 协作而不需要忙等。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  state/.style={draw, rounded corners, minimum width=2.4cm, minimum height=0.75cm, align=center},
+  arrow/.style={-{Latex[length=2mm]}, thick},
+  node distance=1.2cm and 1.6cm
+]
+  \node[state, fill=green!10] (ready) {Ready};
+  \node[state, fill=yellow!10, right=of ready] (running) {Running};
+  \node[state, fill=blue!10, below=of running] (waiting) {Waiting};
+  \node[state, fill=gray!10, right=of running] (finished) {Finished};
+
+  \draw[arrow] (ready) -- node[above]{scheduled} (running);
+  \draw[arrow] (running) -- node[right]{sys\_agent\_wait} (waiting);
+  \draw[arrow] (waiting) -- node[left]{heartbeat/message} (ready);
+  \draw[arrow] (running) -- node[above]{exit} (finished);
+\end{tikzpicture}
+\caption{Agent Loop 状态机}
+\label{fig:loop}
+\end{figure}
+
+\section{任务六：综合演示场景}
+
+综合场景采用 ``Agent 系统管理员''：
+
+\begin{itemize}[leftmargin=2em]
+  \item Admin-Agent 作为系统管理员；
+  \item Worker-Agent 作为可被消息唤醒的协作 Agent；
+  \item Admin-Agent 通过心跳进入一轮 Agent Loop；
+  \item 该轮中调用 \texttt{get\_system\_status} 查询系统状态；
+  \item 调用 \texttt{query\_file} 按语义属性查找目标文件；
+  \item 调用 \texttt{send\_message} 唤醒 Worker-Agent；
+  \item 每一步通过 \texttt{sys\_context\_push} 进入 Context Path；
+  \item 最后打印 Context Path，展示 Agent 的运行历史。
+\end{itemize}
+
+综合演示命令：
+
+\begin{lstlisting}[language={}]
+agent_demo full
+\end{lstlisting}
+
+关键输出：
+
+\begin{lstlisting}[language={}]
+[运行轨迹] Agent -> sys_agent_wait()：进程离开 ready 队列并休眠
+[运行轨迹] Agent -> sys_tool_call(tool_id=1, params=0)：发起结构化工具调用
+[运行轨迹] 内核 -> Agent Context：写入结果 offset=104 len=56
+[结果] file_query matches=1 traversal=64 indexed=2
+[状态] Context Path 节点数=4 当前活跃节点=4
+\end{lstlisting}
+
+\section{系统调用汇总}
+
+\begin{longtable}{p{0.10\linewidth}p{0.28\linewidth}p{0.50\linewidth}}
+\toprule
+\textbf{ID} & \textbf{系统调用} & \textbf{功能} \\
+\midrule
+500 & \texttt{sys\_agent\_create} & 创建 Agent 进程身份并映射 Agent Context。\\
+501 & \texttt{sys\_agent\_info} & 查询 Agent 元信息。\\
+502 & \texttt{sys\_tool\_call} & 执行结构化工具调用并将结果写入 Agent Context。\\
+503 & \texttt{sys\_tool\_list} & 查询可用工具列表。\\
+504 & \texttt{sys\_context\_push} & 追加 Context Path 节点。\\
+505 & \texttt{sys\_context\_query} & 查询 Context Path。\\
+506 & \texttt{sys\_context\_rollback} & 回滚 Context Path active 节点。\\
+507 & \texttt{sys\_context\_clear} & 清空 Context Path。\\
+508 & \texttt{sys\_agent\_heartbeat\_set} & 设置心跳周期。\\
+509 & \texttt{sys\_agent\_heartbeat\_stop} & 停止心跳。\\
+510 & \texttt{sys\_agent\_wait} & 阻塞等待心跳或消息事件。\\
+511 & \texttt{sys\_file\_attr\_set} & 注册或更新语义文件属性。\\
+512 & \texttt{sys\_file\_attr\_delete} & 删除语义文件属性。\\
+\bottomrule
+\end{longtable}
+
+\section{测试与评估}
+
+\subsection{构建检查}
+
+项目使用 stable Rust 配合 \texttt{RUSTC\_BOOTSTRAP=1} 构建，以兼容 rCore 上游代码中的 nightly feature。核心检查命令如下：
+
+\begin{lstlisting}[language={}]
+cd rcore/os
+cargo +stable fmt
+RUSTC_BOOTSTRAP=1 RUSTFLAGS='-Afunction-casts-as-integer' cargo +stable check
+RUSTUP_TOOLCHAIN=stable RUSTC_BOOTSTRAP=1 \
+RUSTFLAGS='-Afunction-casts-as-integer -Clink-arg=-Tsrc/linker.ld -Cforce-frame-pointers=yes' \
+make kernel
+rustup run stable rust-objcopy target/riscv64gc-unknown-none-elf/release/os \
+  --strip-all -O binary target/riscv64gc-unknown-none-elf/release/os.bin
+RUSTUP_TOOLCHAIN=stable RUSTC_BOOTSTRAP=1 make fs-img
+\end{lstlisting}
+
+\subsection{功能测试程序}
+
+\begin{longtable}{p{0.20\linewidth}p{0.58\linewidth}p{0.12\linewidth}}
+\toprule
+\textbf{程序} & \textbf{覆盖内容} & \textbf{结果} \\
+\midrule
+\texttt{agent\_m1} & 普通进程默认不是 Agent；普通父子进程与 Agent 扩展共存。 & 通过\\
+\texttt{agent\_m2} & Agent 创建、PCB 元信息、Agent Context 映射和用户态直接读写。 & 通过\\
+\texttt{agent\_m3} & Tool List、系统状态、进程查询、消息工具和错误工具号。 & 通过\\
+\texttt{agent\_m4} & Context Path push/query/rollback/clear 和配额换轮。 & 通过\\
+\texttt{agent\_m5} & 心跳等待、消息唤醒、非 Agent 错误路径。 & 通过\\
+\texttt{agent\_m6} & 文件属性注册、多条件查询和属性删除。 & 通过\\
+\bottomrule
+\end{longtable}
+
+\subsection{综合演示}
+
+\begin{longtable}{p{0.28\linewidth}p{0.52\linewidth}p{0.12\linewidth}}
+\toprule
+\textbf{程序} & \textbf{覆盖内容} & \textbf{结果} \\
+\midrule
+\texttt{agent\_demo basic} & Agent 创建、工具调用、结果读取、Context Path 写入。 & 通过\\
+\texttt{agent\_demo loop} & 心跳唤醒、Worker-Agent 消息唤醒、Context Path。 & 通过\\
+\texttt{agent\_demo fs\_query\_bench} & 文件属性查询和访问次数对比。 & 通过\\
+\texttt{agent\_demo full} & 串联 M1--M6 机制的 Admin-Agent 端到端场景。 & 通过\\
+\bottomrule
+\end{longtable}
+
+\subsection{性能评估}
+
+文件语义查询 benchmark 注册 4 个语义文件属性项，查询条件为：
+
+\begin{lstlisting}[language={}]
+type=memory AND owner=worker AND tag=social
+\end{lstlisting}
+
+输出：
+
+\begin{lstlisting}[language={}]
+query_file matches=1 traversal=64 indexed=2 first=m7_b
+\end{lstlisting}
+
+全表遍历模型需要检查 64 个槽位，简化索引模型根据第一个条件选出候选项，只需检查 2 个条目。在演示数据集上，候选查询访问次数减少：
+
+\[
+  \frac{64 - 2}{64} \times 100\% = 96.875\%
+\]
+
+\section{关键设计取舍}
+
+\subsection{为什么不在内核中运行 LLM}
+
+赛题关注操作系统如何支持 Agent 工作模式，而非大模型推理本身。将真实 LLM 放入教学内核会引入网络、模型运行时、内存占用和不可复现输出等问题。因此 Agent-OS 使用确定性用户态 Agent 模拟 Agent Loop，重点验证内核机制：结构化调用、上下文管理、事件唤醒和语义查询。
+
+\subsection{为什么使用固定二进制 ABI}
+
+JSON 具有更好的人类可读性，但在教学内核中解析字符串、对象和动态字段会显著增加复杂度和错误面。固定二进制 ABI 更适合内核态实现：字段宽度固定、边界检查简单、可直接复制结构体，也便于把结果写入 Agent Context。
+
+\subsection{为什么 Agent Context 放在用户态}
+
+Agent 的工具结果、路径摘要和缓存属于访问频繁、策略性强的数据。如果全部放在内核态，每次读取都需要系统调用。Agent-OS 让内核管理配额和元信息，而把高频正文放在用户态 Agent Context，使 Agent 可以直接读取缓存，体现机制与策略分离。
+
+\subsection{为什么文件属性表不修改 easy-fs inode}
+
+修改 easy-fs 磁盘格式会引入兼容性和持久化复杂度。当前实现使用内存态语义目录，优先展示 Agent 按属性查询的机制和性能对比。该设计便于在 QEMU 中稳定演示，也为后续持久化到 inode 或单独 metadata 文件保留扩展空间。
+
+\section{当前边界与后续工作}
+
+当前系统仍有一些有意保留的教学化边界：
+
+\begin{itemize}[leftmargin=2em]
+  \item 文件属性表是内存态语义目录，重启后不保留；
+  \item Context Path 的 FIFO 淘汰以写入游标换轮为粒度，粒度较粗；
+  \item 心跳扫描按进程树线性遍历，适合当前教学 demo 规模；
+  \item 当前未实现 \texttt{sys\_agent\_watch/unwatch} 形式的通用事件订阅；
+  \item 未接入外部 LLM API，用户态 demo 使用确定性策略。
+\end{itemize}
+
+后续可以进一步扩展：
+
+\begin{itemize}[leftmargin=2em]
+  \item 将文件属性持久化到 easy-fs inode 或 metadata 文件；
+  \item 将文件属性查询改为真实哈希索引或 B 树索引；
+  \item 支持多 Agent 共享 Context Path 或共享查询结果缓存；
+  \item 根据历史 Context Path 做预测性预取；
+  \item 增加用户态工具动态注册机制；
+  \item 增加更细粒度的 Agent 权限与隔离控制。
+\end{itemize}
+
+\section{结论}
+
+Agent-OS 在 rCore-Tutorial v3 上实现了面向 AI Agent 的内核功能扩展。系统完成了基础任务中的 Agent 进程模型、结构化 Tool Call、Context Path 管理，并实现了进阶任务中的语义文件查询、心跳/消息唤醒和综合演示场景。设计上，Agent-OS 将 Agent 运行时模式抽象为操作系统机制：内核管理身份、配额、调度、唤醒和结构化工具分发；用户态通过 Agent Context 高效保存和读取上下文。该实现展示了在教学操作系统中支持 Agent Loop 的一种可运行、可验证、可演示的设计路径。
+
+\end{document}

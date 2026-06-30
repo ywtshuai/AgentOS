@@ -30,13 +30,16 @@ fn call_tool(request: &ToolRequest, info: &AgentInfo) -> ToolResponse {
 
 #[unsafe(no_mangle)]
 pub fn main() -> i32 {
+    println!("[agent_m3] Task 2: structured kernel Tool Call interface.");
+    println!("[check] List kernel tools exposed to Agent processes.");
     let mut tools = [ToolInfo::default(); 4];
     assert!(tool_list(&mut tools) >= 3);
     assert_eq!(tools[0].tool_id, TOOL_GET_SYSTEM_STATUS);
     assert_eq!(tools[1].tool_id, TOOL_QUERY_PROCESS);
     assert_eq!(tools[2].tool_id, TOOL_SEND_MESSAGE);
-    println!("agent_m3 tool_list passed");
+    println!("[result] tool_list includes system_status, query_process, and send_message.");
 
+    println!("[check] Non-Agent process attempts to call an Agent-only tool.");
     let mut response = ToolResponse::default();
     let request = ToolRequest {
         tool_id: TOOL_GET_SYSTEM_STATUS,
@@ -44,20 +47,29 @@ pub fn main() -> i32 {
     };
     assert_eq!(tool_call(&request, &mut response), -3);
     assert_eq!(response.status, -3);
-    println!("agent_m3 non-agent guard passed");
+    println!("[result] Kernel rejects non-Agent tool_call with status -3.");
 
+    println!("[check] Create Admin-Agent and read tool result from Agent Context.");
     assert_eq!(agent_create(ADMIN_AGENT, 100, 4096), 0);
     let mut info = AgentInfo::default();
     assert_eq!(agent_info(-1, &mut info), 0);
 
     let response = call_tool(&request, &info);
+    println!(
+        "[trace] sys_tool_call wrote result to Agent Context offset={} len={}.",
+        response.result_offset, response.result_len
+    );
     assert_eq!(response.result_len, size_of::<ToolSystemStatus>());
     let status: ToolSystemStatus = unsafe { read_context(&info, response.result_offset) };
     assert!(status.process_count >= 1);
     assert!(status.agent_count >= 1);
     assert_eq!(status.current_pid, info.pid);
-    println!("agent_m3 get_system_status passed");
+    println!(
+        "[result] get_system_status: processes={} agents={} current_pid={}.",
+        status.process_count, status.agent_count, status.current_pid
+    );
 
+    println!("[check] Query process table by Agent type.");
     let query = ToolRequest {
         tool_id: TOOL_QUERY_PROCESS,
         param_count: 1,
@@ -78,8 +90,12 @@ pub fn main() -> i32 {
     assert!(processes.total_matches >= 1);
     assert!(processes.returned >= 1);
     assert_eq!(processes.items[0].agent_type, ADMIN_AGENT);
-    println!("agent_m3 query_process passed");
+    println!(
+        "[result] query_process found {} matching Admin-Agent process(es).",
+        processes.total_matches
+    );
 
+    println!("[check] Fork Worker-Agent and send it a structured message.");
     let pid = fork();
     if pid == 0 {
         assert_eq!(agent_create(WORKER_AGENT, 0, 1024), 0);
@@ -111,16 +127,20 @@ pub fn main() -> i32 {
     let mut exit_code = 0;
     assert_eq!(waitpid(pid as usize, &mut exit_code), pid);
     assert_eq!(exit_code, 0);
-    println!("agent_m3 send_message passed");
+    println!(
+        "[result] send_message accepted target_pid={} target_agent_type={}.",
+        message.target_pid, message.target_agent_type
+    );
 
+    println!("[check] Unknown tool id should return a structured error.");
     let bad = ToolRequest {
         tool_id: 99,
         ..ToolRequest::default()
     };
     assert_eq!(tool_call(&bad, &mut response), -4);
     assert_eq!(response.status, -4);
-    println!("agent_m3 bad_tool passed");
+    println!("[result] Unknown tool returns status -4.");
 
-    println!("agent_m3 passed");
+    println!("[agent_m3] passed");
     0
 }

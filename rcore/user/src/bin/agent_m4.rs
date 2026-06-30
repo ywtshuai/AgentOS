@@ -46,11 +46,14 @@ fn query_all() -> ContextQueryResult {
 
 #[unsafe(no_mangle)]
 pub fn main() -> i32 {
+    println!("[agent_m4] Task 3: Context Path push/query/rollback/clear and quota behavior.");
+    println!("[check] Non-Agent process tries to query Context Path.");
     let request = ContextQueryRequest::default();
     let mut query = ContextQueryResult::default();
     assert_eq!(context_query(&request, &mut query), -3);
-    println!("agent_m4 non-agent guard passed");
+    println!("[result] Kernel rejects non-Agent context_query with status -3.");
 
+    println!("[check] Create Agent and push 5 tool-call history nodes.");
     assert_eq!(agent_create(AGENT_TYPE, 0, QUOTA), 0);
     let mut info = AgentInfo::default();
     assert_eq!(agent_info(-1, &mut info), 0);
@@ -82,14 +85,22 @@ pub fn main() -> i32 {
     assert_eq!(query.returned, 5);
     assert_eq!(query.active_node_id, saved[4].node_id);
     assert_eq!(query.nodes[2].node_id, saved[2].node_id);
-    println!("agent_m4 push/query passed");
+    println!(
+        "[result] Context Path contains {} nodes, active_node={}.",
+        query.total_nodes, query.active_node_id
+    );
 
+    println!("[check] Roll back active Context Path to an earlier node.");
     assert_eq!(context_rollback(saved[2].node_id), 0);
     query = query_all();
     assert_eq!(query.total_nodes, 3);
     assert_eq!(query.active_node_id, saved[2].node_id);
-    println!("agent_m4 rollback passed");
+    println!(
+        "[result] Rollback kept {} nodes, active_node={}.",
+        query.total_nodes, query.active_node_id
+    );
 
+    println!("[check] Push a large node to trigger quota wrap/FIFO behavior.");
     let big_req = [7u8; 900];
     let big_res = [9u8; 1];
     let big = push_node(99, &big_req, &big_res);
@@ -97,14 +108,15 @@ pub fn main() -> i32 {
     assert_eq!(query.total_nodes, 1);
     assert_eq!(query.active_node_id, big.node_id);
     assert_eq!(big.request_offset, 0);
-    println!("agent_m4 fifo wrap passed");
+    println!("[result] Old path entries were evicted; new node starts at offset 0.");
 
+    println!("[check] Clear Context Path.");
     assert_eq!(context_clear(), 0);
     query = query_all();
     assert_eq!(query.total_nodes, 0);
     assert_eq!(query.active_node_id, 0);
-    println!("agent_m4 clear passed");
+    println!("[result] Context Path is empty after clear.");
 
-    println!("agent_m4 passed");
+    println!("[agent_m4] passed");
     0
 }

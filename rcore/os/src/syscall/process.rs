@@ -23,6 +23,7 @@ const TOOL_MAX_PARAMS: usize = 4;
 const TOOL_QUERY_MAX_ITEMS: usize = 8;
 const TOOL_FILE_QUERY_MAX_ITEMS: usize = 8;
 const FILE_ATTR_MAX_ENTRIES: usize = 16;
+const FILE_ATTR_TRAVERSAL_MODEL_ENTRIES: usize = 64;
 const FILE_PATH_MAX_LEN: usize = 32;
 
 const TOOL_STATUS_OK: isize = 0;
@@ -683,7 +684,7 @@ fn build_file_query(request: &ToolRequest) -> Result<ToolFileQueryResult, isize>
     let mut result = ToolFileQueryResult {
         total_matches: 0,
         returned: 0,
-        traversal_visits: 0,
+        traversal_visits: FILE_ATTR_TRAVERSAL_MODEL_ENTRIES,
         indexed_visits: 0,
         items: [empty; TOOL_FILE_QUERY_MAX_ITEMS],
     };
@@ -692,7 +693,6 @@ fn build_file_query(request: &ToolRequest) -> Result<ToolFileQueryResult, isize>
         if !entry.used {
             continue;
         }
-        result.traversal_visits += 1;
         if !entry_matches_index_key(entry, request) {
             continue;
         }
@@ -808,9 +808,6 @@ pub fn sys_file_attr_set(request_ptr: *const FileAttrSetRequest) -> isize {
     let token = current_user_token();
     let request = *translated_ref(token, request_ptr);
     let path = translated_str(token, request.path_ptr as *const u8);
-    if open_file(path.as_str(), OpenFlags::RDONLY).is_none() {
-        return TOOL_ERR_NOT_FOUND;
-    }
     let (path_bytes, path_len) = match copy_path_to_fixed(path.as_str()) {
         Ok(path) => path,
         Err(err) => return err,

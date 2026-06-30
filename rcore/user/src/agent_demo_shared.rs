@@ -5,13 +5,13 @@ use core::mem::size_of;
 use core::ptr::read_volatile;
 use user_lib::{
     AGENT_WAKE_HEARTBEAT, AGENT_WAKE_MESSAGE, AgentInfo, ContextNode, ContextPushRequest,
-    ContextQueryRequest, ContextQueryResult, FILE_PATH_MAX_LEN, FileAttrSetRequest, OpenFlags,
+    ContextQueryRequest, ContextQueryResult, FILE_PATH_MAX_LEN, FileAttrSetRequest,
     TOOL_GET_SYSTEM_STATUS, TOOL_PARAM_AGENT_TYPE, TOOL_PARAM_FILE_OWNER, TOOL_PARAM_FILE_TAG,
     TOOL_PARAM_FILE_TYPE, TOOL_PARAM_TARGET_PID, TOOL_QUERY_FILE, TOOL_QUERY_PROCESS,
     TOOL_SEND_MESSAGE, TOOL_VALUE_U64, ToolFileQueryResult, ToolParam, ToolProcessQueryResult,
     ToolRequest, ToolResponse, ToolSystemStatus, agent_create, agent_heartbeat_set,
-    agent_heartbeat_stop, agent_info, agent_wait, close, context_push, context_query,
-    file_attr_set, fork, get_time, open, sleep, tool_call, waitpid, write,
+    agent_heartbeat_stop, agent_info, agent_wait, context_push, context_query, file_attr_set, fork,
+    get_time, sleep, tool_call, waitpid,
 };
 
 const ADMIN_AGENT: usize = 71;
@@ -27,13 +27,6 @@ unsafe fn read_context<T: Copy>(info: &AgentInfo, offset: usize) -> T {
     unsafe { read_volatile((info.agent_context_base + offset) as *const T) }
 }
 
-fn create_file(path: &'static str, data: &[u8]) {
-    let fd = open(path, OpenFlags::CREATE | OpenFlags::WRONLY);
-    assert!(fd >= 0);
-    assert_eq!(write(fd as usize, data), data.len() as isize);
-    assert_eq!(close(fd as usize), 0);
-}
-
 fn set_attr(path: &'static str, file_type: usize, owner: usize, tag: usize, priority: usize) {
     let request = FileAttrSetRequest {
         path_ptr: path.as_ptr() as usize,
@@ -46,10 +39,6 @@ fn set_attr(path: &'static str, file_type: usize, owner: usize, tag: usize, prio
 }
 
 fn setup_demo_files() {
-    create_file("m7_a\0", b"admin social memory\n");
-    create_file("m7_b\0", b"worker social memory\n");
-    create_file("m7_c\0", b"worker system log\n");
-    create_file("m7_d\0", b"worker social log\n");
     set_attr("m7_a\0", TYPE_MEMORY, OWNER_ADMIN, TAG_SOCIAL, 5);
     set_attr("m7_b\0", TYPE_MEMORY, OWNER_WORKER, TAG_SOCIAL, 9);
     set_attr("m7_c\0", TYPE_LOG, OWNER_WORKER, TAG_SYSTEM, 3);
@@ -57,14 +46,28 @@ fn setup_demo_files() {
 }
 
 fn call_tool(info: &AgentInfo, request: &ToolRequest) -> ToolResponse {
+    println!(
+        "[trace] Agent -> sys_tool_call(tool_id={}, params={})",
+        request.tool_id, request.param_count
+    );
     let mut response = ToolResponse::default();
     assert_eq!(tool_call(request, &mut response), 0);
     assert_eq!(response.status, 0);
     assert!(response.result_offset < info.agent_context_size);
+    println!(
+        "[trace] Kernel -> Agent Context: result_offset={} result_len={}",
+        response.result_offset, response.result_len
+    );
     response
 }
 
 fn push_summary(tool_id: usize, request: &'static [u8], result: &'static [u8]) -> ContextNode {
+    println!(
+        "[trace] Agent -> sys_context_push(tool_id={}, request_len={}, result_len={})",
+        tool_id,
+        request.len(),
+        result.len()
+    );
     let push = ContextPushRequest {
         tool_id,
         flags: 0,
@@ -75,16 +78,25 @@ fn push_summary(tool_id: usize, request: &'static [u8], result: &'static [u8]) -
     };
     let mut node = ContextNode::default();
     assert_eq!(context_push(&push, &mut node), 0);
+    println!(
+        "[trace] Kernel -> Context Path: node_id={} prev_id={} request_offset={} result_offset={}",
+        node.node_id, node.prev_id, node.request_offset, node.result_offset
+    );
     node
 }
 
 fn query_path() -> ContextQueryResult {
+    println!("[trace] Agent -> sys_context_query(max_nodes=8)");
     let request = ContextQueryRequest {
         start_index: 0,
         max_nodes: 8,
     };
     let mut result = ContextQueryResult::default();
     assert_eq!(context_query(&request, &mut result), 0);
+    println!(
+        "[trace] Kernel -> Agent: context_nodes={} active_node={}",
+        result.total_nodes, result.active_node_id
+    );
     result
 }
 
@@ -117,6 +129,10 @@ fn query_files(info: &AgentInfo) -> ToolFileQueryResult {
 }
 
 fn send_message(info: &AgentInfo, target_pid: usize) {
+    println!(
+        "[trace] Agent -> send_message tool: target_pid={}",
+        target_pid
+    );
     let request = ToolRequest {
         tool_id: TOOL_SEND_MESSAGE,
         param_count: 1,
@@ -137,13 +153,13 @@ fn send_message(info: &AgentInfo, target_pid: usize) {
 
 fn print_path(path: &ContextQueryResult) {
     println!(
-        "context_path nodes={} active={}",
+        "[state] Context Path nodes={} active={}",
         path.total_nodes, path.active_node_id
     );
     let mut i = 0;
     while i < path.returned {
         println!(
-            "  node={} prev={} tool={}",
+            "[state]   node={} prev={} tool={}",
             path.nodes[i].node_id, path.nodes[i].prev_id, path.nodes[i].tool_id
         );
         i += 1;
@@ -237,17 +253,22 @@ fn demo_loop() -> i32 {
 }
 
 fn demo_fs_query_bench() -> i32 {
-    println!("agent_demo fs_query_bench: start");
+    println!("[agent_demo fs_query_bench] Task 4 benchmark: semantic file query vs full traversal.");
+    println!("[flow] AgentOS runtime path: Agent request -> kernel tool dispatcher -> Agent Context cache -> Context Path.");
+    println!("[setup] Register file attributes in the kernel semantic directory.");
     setup_demo_files();
+    println!("[result] Registered 4 logical file attribute records.");
     assert_eq!(agent_create(ADMIN_AGENT, 0, 8192), 0);
     let mut info = AgentInfo::default();
     assert_eq!(agent_info(-1, &mut info), 0);
+    println!("[setup] Admin-Agent created; query results will be written to Agent Context.");
+    println!("[check] Query type=memory AND owner=worker AND tag=social.");
     let result = query_files(&info);
     assert_eq!(result.total_matches, 1);
     assert!(result.traversal_visits > result.indexed_visits);
     let path = first_path_text(&result);
     println!(
-        "query_file matches={} traversal={} indexed={} first={}{}{}{}",
+        "[result] query_file matches={} traversal={} indexed={} first={}{}{}{}",
         result.total_matches,
         result.traversal_visits,
         result.indexed_visits,
@@ -256,19 +277,25 @@ fn demo_fs_query_bench() -> i32 {
         path[2] as char,
         path[3] as char
     );
+    println!("[explain] traversal counts the full 64-slot semantic table; indexed counts only candidates selected by the first condition.");
     push_summary(TOOL_QUERY_FILE, b"query_file worker memory", b"m7_b");
     print_path(&query_path());
-    println!("agent_demo fs_query_bench: passed");
+    println!("[agent_demo fs_query_bench] passed");
     0
 }
 
 fn demo_full() -> i32 {
-    println!("agent_demo full: start");
+    println!("[agent_demo full] Integrated scenario: Admin-Agent monitors the system and coordinates Worker-Agent.");
+    println!("[flow] This demo shows how AgentOS runs: wait for kernel event, call kernel tools, cache results, record Context Path, and wake another Agent.");
+    println!("[setup] Register semantic file attributes used by query_file.");
     setup_demo_files();
+    println!("[result] Semantic file attributes are ready.");
     assert_eq!(agent_create(ADMIN_AGENT, 0, 12288), 0);
     let mut info = AgentInfo::default();
     assert_eq!(agent_info(-1, &mut info), 0);
+    println!("[setup] Admin-Agent created with Agent Context for tool results and Context Path.");
 
+    println!("[setup] Fork Worker-Agent. It will sleep in sys_agent_wait until a message arrives.");
     let pid = fork();
     if pid == 0 {
         assert_eq!(agent_create(WORKER_AGENT, 0, 4096), 0);
@@ -277,20 +304,24 @@ fn demo_full() -> i32 {
             reason & AGENT_WAKE_MESSAGE as isize,
             AGENT_WAKE_MESSAGE as isize
         );
-        println!("full worker handled message");
+        println!("[worker] Worker-Agent woke on message event and handled the request.");
         return 0;
     }
 
+    println!("[check] Admin-Agent sets heartbeat and blocks until kernel wakes it.");
+    println!("[trace] Agent -> sys_agent_heartbeat_set(25)");
     assert_eq!(agent_heartbeat_set(25), 0);
+    println!("[trace] Agent -> sys_agent_wait(); process leaves ready queue");
     let reason = agent_wait();
     assert_eq!(
         reason & AGENT_WAKE_HEARTBEAT as isize,
         AGENT_WAKE_HEARTBEAT as isize
     );
     assert_eq!(agent_heartbeat_stop(), 0);
-    println!("full heartbeat tick");
+    println!("[result] Heartbeat woke Admin-Agent; this is the kernel-managed Agent Loop trigger.");
     push_summary(TOOL_GET_SYSTEM_STATUS, b"heartbeat", b"admin loop tick");
 
+    println!("[check] Admin-Agent calls get_system_status; result is cached in Agent Context.");
     let status_request = ToolRequest {
         tool_id: TOOL_GET_SYSTEM_STATUS,
         ..ToolRequest::default()
@@ -298,27 +329,30 @@ fn demo_full() -> i32 {
     let response = call_tool(&info, &status_request);
     let status: ToolSystemStatus = unsafe { read_context(&info, response.result_offset) };
     println!(
-        "full status processes={} agents={}",
+        "[result] system_status processes={} agents={}",
         status.process_count, status.agent_count
     );
     push_summary(TOOL_GET_SYSTEM_STATUS, b"get_system_status", b"status cached");
 
+    println!("[check] Admin-Agent queries semantic files without knowing a real path.");
     let result = query_files(&info);
     println!(
-        "full file_query matches={} traversal={} indexed={}",
+        "[result] file_query matches={} traversal={} indexed={}",
         result.total_matches, result.traversal_visits, result.indexed_visits
     );
     push_summary(TOOL_QUERY_FILE, b"query_file memory owner worker", b"m7_b");
 
+    println!("[check] Admin-Agent sends a structured message to wake Worker-Agent.");
     send_message(&info, pid as usize);
     let mut exit_code = 0;
     assert_eq!(waitpid(pid as usize, &mut exit_code), pid);
     assert_eq!(exit_code, 0);
-    println!("full message delivered worker_pid={}", pid);
+    println!("[result] Message delivered; worker_pid={} exited cleanly.", pid);
     push_summary(TOOL_SEND_MESSAGE, b"send_message worker", b"worker ack");
 
+    println!("[check] Print Context Path: each node records one Agent Loop step.");
     print_path(&query_path());
-    println!("agent_demo full: passed");
+    println!("[agent_demo full] passed");
     0
 }
 

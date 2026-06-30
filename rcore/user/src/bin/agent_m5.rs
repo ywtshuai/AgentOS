@@ -35,11 +35,14 @@ fn send_message(target_pid: usize) {
 
 #[unsafe(no_mangle)]
 pub fn main() -> i32 {
+    println!("[agent_m5] Task 5: Agent Loop heartbeat wait and message wakeup.");
+    println!("[check] Non-Agent process tries Agent Loop syscalls.");
     assert_eq!(agent_wait(), -3);
     assert_eq!(agent_heartbeat_set(10), -3);
     assert_eq!(agent_heartbeat_stop(), -3);
-    println!("agent_m5 non-agent guard passed");
+    println!("[result] Kernel rejects Agent Loop syscalls from non-Agent processes.");
 
+    println!("[check] Create Admin-Agent, set heartbeat, and block in sys_agent_wait.");
     assert_eq!(agent_create(ADMIN_AGENT, 0, 4096), 0);
     assert_eq!(agent_heartbeat_set(30), 0);
     let start = user_lib::get_time();
@@ -54,8 +57,9 @@ pub fn main() -> i32 {
     let mut info = AgentInfo::default();
     assert_eq!(agent_info(-1, &mut info), 0);
     assert_eq!(info.heartbeat_interval, 0);
-    println!("agent_m5 heartbeat wake passed");
+    println!("[result] Heartbeat woke Agent after {} ms; heartbeat stopped.", elapsed);
 
+    println!("[check] Worker-Agent waits until Admin-Agent sends a message.");
     let pid = fork();
     if pid == 0 {
         assert_eq!(agent_create(WORKER_AGENT, 0, 1024), 0);
@@ -67,7 +71,7 @@ pub fn main() -> i32 {
         let mut info = AgentInfo::default();
         assert_eq!(agent_info(-1, &mut info), 0);
         assert_eq!(info.pending_messages, 0);
-        println!("agent_m5 worker message wake passed");
+        println!("[result] Worker-Agent woke because of message event.");
         return 0;
     }
 
@@ -76,8 +80,8 @@ pub fn main() -> i32 {
     let mut exit_code = 0;
     assert_eq!(waitpid(pid as usize, &mut exit_code), pid);
     assert_eq!(exit_code, 0);
-    println!("agent_m5 message wake passed");
+    println!("[result] Admin-Agent message woke worker_pid={}.", pid);
 
-    println!("agent_m5 passed");
+    println!("[agent_m5] passed");
     0
 }
